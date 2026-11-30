@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python: '3.11'
+            tox: py311
+          - python: '3.13'
+            tox: py313
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: '0.13.5'
+      - name: Install system test dependencies
+        run: sudo apt-get update && sudo apt-get install -y rsync gnupg gpgv gzip logrotate
+      - name: Check lockfile and run tests
+        run: |
+          uv sync --locked --extra dev
+          uv run --no-sync tox -e "${{ matrix.tox }}"
+      - name: Lint and type-check
+        if: matrix.tox == 'py313'
+        run: uv run --no-sync tox -e ruff,mypy
+      - name: Smoke-test the installed wheel
+        run: |
+          smoke_dir="$(mktemp -d)"
+          uv build --wheel --out-dir "$smoke_dir/wheels"
+          uv venv --python "${{ matrix.python }}" "$smoke_dir/venv"
+          uv pip install --python "$smoke_dir/venv/bin/python" "$smoke_dir"/wheels/*.whl
+          cd "$smoke_dir"
+          "$smoke_dir/venv/bin/amp" --help
+          "$smoke_dir/venv/bin/amp" init --config "$smoke_dir/amp.toml" --format json

@@ -1,0 +1,144 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump_type:
+        description: Version bump type
+        type: choice
+        required: true
+        default: patch
+        options: [patch, minor, major]
+  pull_request:
+    branches: [main]
+    types: [closed]
+
+permissions:
+  contents: read
+
+jobs:
+  bump-version:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release-bump
+      cancel-in-progress: false
+    steps:
+      - name: Create release app token
+        id: app-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID || secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          token: ${{ steps.app-token.outputs.token }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: '0.13.5'
+      - name: Open version-bump pull request
+        env:
+          BUMP_TYPE: ${{ inputs.bump_type }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        shell: bash
+        run: |
+          open_releases=$(gh api --paginate \
+            "repos/$GITHUB_REPOSITORY/pulls?state=open&base=main&per_page=100" \
+            --jq '.[] | select(.head.repo.full_name == .base.repo.full_name and (.head.ref | startswith("release-bump/v"))) | .number')
+          if [[ -n "$open_releases" ]]; then
+            echo "::error::Merge or close the open version-bump pull request before starting another release."
+            exit 1
+          fi
+
+          version=$(uv version --bump "$BUMP_TYPE" --no-sync --short)
+          uv lock --check
+          tag="v$version"
+          branch="release-bump/$tag"
+          existing_refs=$(git ls-remote origin "refs/tags/$tag" "refs/heads/$branch")
+          if [[ -n "$existing_refs" ]]; then
+            echo "::error::The tag $tag or branch $branch already exists."
+            exit 1
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add pyproject.toml uv.lock
+          git commit -m "Bump version to $version"
+          git push origin "HEAD:refs/heads/$branch"
+          gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" \
+            --title "Release $tag" \
+            --body "Bump AMP to $version and refresh the lockfile. Merging this pull request tags the merged commit and publishes the GitHub release."
+
+  tag-and-release:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      startsWith(github.event.pull_request.head.ref, 'release-bump/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ github.event.pull_request.head.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: '0.13.5'
+      - name: Verify version and build distributions
+        id: build
+        env:
+          RELEASE_BRANCH: ${{ github.event.pull_request.head.ref }}
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        shell: bash
+        run: |
+          if [[ "$(git rev-parse HEAD)" != "$MERGE_SHA" ]]; then
+            echo "::error::Checkout does not match the pull request's merged commit."
+            exit 1
+          fi
+          version=$(uv version --short)
+          if [[ "$RELEASE_BRANCH" != "release-bump/v$version" || ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::The release branch does not match a stable version in pyproject.toml."
+            exit 1
+          fi
+          uv lock --check
+          uv build --out-dir "$RUNNER_TEMP/amp-dist"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+      - name: Tag the merged commit and publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.build.outputs.tag }}
+        shell: bash
+        run: |
+          ref="refs/tags/$TAG"
+          if ! git show-ref --verify --quiet "$ref"; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag --annotate "$TAG" --message "Release $TAG"
+            git push origin "$ref"
+          elif [[ "$(git rev-parse "$ref^{commit}")" != "$(git rev-parse HEAD)" ]]; then
+            echo "::error::Tag $TAG already points to a different commit."
+            exit 1
+          fi
+          if ! draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' 2>/dev/null); then
+            gh release create "$TAG" "$RUNNER_TEMP"/amp-dist/* \
+              --repo "$GITHUB_REPOSITORY" --title "$TAG" --verify-tag --generate-notes
+          elif [[ "$draft" == true ]]; then
+            gh release upload "$TAG" "$RUNNER_TEMP"/amp-dist/* --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+          else
+            echo "::notice::GitHub release $TAG already exists."
+          fi

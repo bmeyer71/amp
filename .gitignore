@@ -1,0 +1,8 @@
+.envrc
+/.env
+/.env.local
+/amp.toml
+/var/amp/
+misc
+__pycache__/
+amp.egg-info/
