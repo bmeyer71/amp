@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import sqlite3
 import tomllib
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -476,23 +478,16 @@ def run_repair(
                     )
 
             if prune_orphaned_revisions:
-                history_roots = {
-                    row["publish_root"]
-                    for row in connection.execute(
-                        "SELECT publish_root FROM publication_history WHERE status = 'success'"
-                    )
-                }
-                revisions_root = config.paths.publish_path / ".revisions"
-                if revisions_root.exists():
-                    for child in revisions_root.rglob("r*"):
-                        if child.is_dir() and str(child) not in history_roots:
-                            shutil.rmtree(child)
-                            repaired.append(
-                                {
-                                    "path": "publish.orphaned_revision",
-                                    "message": f"removed orphaned revision directory {child}",
-                                }
-                            )
+                # Exclude publication activation between checking references and removing a root.
+                with SQLiteLockManager(connection).writing():
+                    for child in _iter_orphaned_revision_roots(connection, config.paths.publish_path):
+                        shutil.rmtree(child)
+                        repaired.append(
+                            {
+                                "path": "publish.orphaned_revision",
+                                "message": f"removed orphaned revision directory {child}",
+                            }
+                        )
 
             remaining = _collect_reconcile_findings(connection, config)
             payload = {
@@ -603,6 +598,37 @@ def _assert_integrity(database_path: Path) -> None:
         connection.close()
 
 
+def _iter_orphaned_revision_roots(
+    connection: sqlite3.Connection, publish_root: Path
+) -> Iterator[Path]:
+    revisions_root = publish_root / ".revisions"
+    if revisions_root.is_symlink() or not revisions_root.is_dir():
+        return
+
+    retained_roots = {
+        Path(row["root"]).resolve()
+        for row in connection.execute(
+            """
+            SELECT publish_root AS root FROM publication_history WHERE status = 'success'
+            UNION SELECT active_root FROM publications
+            UNION SELECT target_root FROM publication_activation_intents
+            """
+        )
+    }
+    retained_roots.update(link.resolve() for link in publish_root.iterdir() if link.is_symlink())
+    for publication_dir in sorted(revisions_root.iterdir()):
+        if publication_dir.is_symlink() or not publication_dir.is_dir():
+            continue
+        for revision_dir in sorted(publication_dir.iterdir()):
+            if (
+                re.fullmatch(r"r[1-9][0-9]*", revision_dir.name)
+                and not revision_dir.is_symlink()
+                and revision_dir.is_dir()
+                and revision_dir.resolve() not in retained_roots
+            ):
+                yield revision_dir
+
+
 def _collect_reconcile_findings(
     connection: sqlite3.Connection, config: AppConfig
 ) -> list[dict[str, str]]:
@@ -648,22 +674,13 @@ def _collect_reconcile_findings(
                 }
             )
 
-    history_roots = {
-        row["publish_root"]
-        for row in connection.execute(
-            "SELECT publish_root FROM publication_history WHERE status = 'success'"
+    for child in _iter_orphaned_revision_roots(connection, config.paths.publish_path):
+        findings.append(
+            {
+                "path": "publish.orphaned_revision",
+                "message": f"revision directory is not referenced or served: {child}",
+            }
         )
-    }
-    revisions_root = config.paths.publish_path / ".revisions"
-    if revisions_root.exists():
-        for child in revisions_root.rglob("r*"):
-            if child.is_dir() and str(child) not in history_roots:
-                findings.append(
-                    {
-                        "path": "publish.orphaned_revision",
-                        "message": f"revision directory is not referenced by publication history: {child}",
-                    }
-                )
 
     staging_root = config.paths.publish_path / ".staging"
     if staging_root.exists():

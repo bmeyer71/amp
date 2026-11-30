@@ -1031,6 +1031,10 @@ options:
   --format {text,json}  result output format
 ```
 
+Orphan cleanup only considers real revision roots at `publish/.revisions/<publication>/r<number>`.
+It does not scan inside revisions or remove roots referenced by successful history, active
+publications, pending activations, or live publication symlinks.
+
 ### `amp verify`
 
 `amp verify` also emits a structured completion summary through the configured `[logging]` destination and level. That logging is separate from `--progress`, which still writes stage progress to stderr.
