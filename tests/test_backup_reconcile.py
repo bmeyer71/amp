@@ -70,6 +70,9 @@ def test_backup_create_reconcile_and_restore(
     temp_artifact = root / "var" / "amp" / "tmp" / "artifact.tmp"
     temp_artifact.write_text("tmp", encoding="utf-8")
     publication_link = root / "var" / "amp" / "publish" / "stable"
+    published_package = publication_link.resolve() / "pool" / "main" / "r" / "r1" / "package.deb"
+    published_package.parent.mkdir(parents=True)
+    published_package.write_bytes(b"published package")
     publication_link.unlink()
     publication_link.symlink_to("missing-target")
     db_path = root / "var" / "amp" / "state" / "amp.db"
@@ -128,6 +131,7 @@ def test_backup_create_reconcile_and_restore(
     assert repair_payload["remaining_finding_count"] == 0
     assert not staging_file.exists()
     assert not temp_artifact.exists()
+    assert published_package.read_bytes() == b"published package"
 
     reconcile_after_result = run_cli(
         ["reconcile", "--config", str(config_path), "--format", "json"]
@@ -180,6 +184,54 @@ def test_backup_create_reconcile_and_restore(
     assert "reconcile found no drift" in log_content
     assert "command=maintenance.repair" in log_content
     assert "maintenance repair completed" in log_content
+
+
+def test_orphaned_revision_repair_only_removes_unreferenced_revision_roots(
+    tmp_path: Path, run_cli
+) -> None:
+    config_path = tmp_path / "amp.toml"
+    assert run_cli(["init", "--config", str(config_path)]).exit_code == ExitCode.SUCCESS
+    data_root = tmp_path / "var" / "amp"
+    publish_root = data_root / "publish"
+    revision_root = publish_root / ".revisions" / "stable"
+    orphan = revision_root / "r1"
+    served = revision_root / "r2"
+    pending = revision_root / "r3"
+    unrelated = revision_root / "report"
+    external = tmp_path / "outside" / "r4"
+    for path in (orphan, served, pending, unrelated, external):
+        path.mkdir(parents=True)
+    (publish_root / "stable").symlink_to(served.relative_to(publish_root))
+    (revision_root / "r4").symlink_to(external, target_is_directory=True)
+    (revision_root.parent / "redirect").symlink_to(external.parent, target_is_directory=True)
+    connection = sqlite3.connect(data_root / "state" / "amp.db")
+    try:
+        connection.execute(
+            "INSERT INTO publication_activation_intents VALUES (?, ?)", ("stable", str(pending))
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    flags = ["--config", str(config_path), "--format", "json"]
+    reconcile = run_cli(["reconcile", *flags])
+    assert reconcile.exit_code == ExitCode.MAINTENANCE_REQUIRED
+    orphan_findings = [
+        item["message"]
+        for item in reconcile.stdout_json()["findings"]
+        if item["path"] == "publish.orphaned_revision"
+    ]
+    assert len(orphan_findings) == 1
+    assert orphan_findings[0].endswith(str(orphan))
+
+    repair = run_cli(["maintenance", "repair", "--orphaned-revisions", *flags])
+    assert repair.exit_code == ExitCode.MAINTENANCE_REQUIRED
+    assert repair.stdout_json()["repaired_count"] == 1
+    assert not orphan.exists()
+    assert all(path.is_dir() for path in (served, pending, unrelated, external))
+    assert (publish_root / "stable").resolve() == served
+    assert (revision_root / "r4").is_symlink()
+    assert (revision_root.parent / "redirect").is_symlink()
 
 
 def test_db_cleanup_uses_fast_default_and_optional_orphan_scan(
