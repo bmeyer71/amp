@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "amp"
-version = "0.2.5"
+version = "0.2.6"
 description = "AMP: a Python-native APT repository manager for self-hosted operators"
 readme = "README.md"
 requires-python = ">=3.11"
