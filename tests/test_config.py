@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from amp.config import (
     config_to_dict,
     load_config,
@@ -9,6 +11,14 @@ from amp.config import (
     validate_config,
 )
 from amp.redaction import REDACTED
+
+
+@pytest.mark.parametrize("value", ["-1", "true", "1.5", '"3"'])
+def test_backup_retention_rejects_invalid_counts(tmp_path: Path, value: str) -> None:
+    config_path = tmp_path / "amp.toml"
+    config_path.write_text(f"[backup]\nretention_count = {value}\n", encoding="utf-8")
+    issues = validate_config(load_config(config_path))
+    assert any(issue.path == "backup.retention_count" for issue in issues)
 
 
 def test_load_config_resolves_relative_paths(tmp_path: Path) -> None:

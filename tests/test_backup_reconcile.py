@@ -1,11 +1,74 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pytest
+
+from amp.config import load_config
 from amp.exit_codes import ExitCode
+from amp.storage import bootstrap_storage
+
+
+@pytest.mark.parametrize(("retention_count", "pruned_count"), [(None, 1), (2, 2), (0, 0)])
+def test_backup_create_prunes_only_completed_automatic_backups(
+    tmp_path: Path,
+    run_cli,
+    retention_count: int | None,
+    pruned_count: int,
+) -> None:
+    config_path = tmp_path / "amp.toml"
+    config_text = "version = 1\n"
+    if retention_count is not None:
+        config_text += f"\n[backup]\nretention_count = {retention_count}\n"
+    config_path.write_text(config_text, encoding="utf-8")
+    bootstrap_storage(load_config(config_path))
+    command = ["backup", "create", "--config", str(config_path), "--format", "json"]
+    manual = run_cli([*command, "--name", "before-upgrade"])
+    assert manual.exit_code == ExitCode.SUCCESS
+    manual_dir = Path(manual.stdout_json()["backup_root"])
+    backup_path = manual_dir.parent
+
+    legacy_names = ["20200101T010000Z", "20200102T010000Z", "20200103T010000Z"]
+    for name in reversed(legacy_names):
+        destination = backup_path / name
+        shutil.copytree(manual_dir, destination)
+        manifest_path = destination / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest.pop("automatic")
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    invalid_date = backup_path / "20201301T010000Z"
+    shutil.copytree(backup_path / legacy_names[0], invalid_date)
+    incomplete = backup_path / "20990101T010000Z"
+    shutil.copytree(backup_path / legacy_names[0], incomplete)
+    (incomplete / "amp.db").unlink()
+    symlink = backup_path / "20990102T010000Z"
+    symlink.symlink_to(backup_path / legacy_names[-1], target_is_directory=True)
+
+    named_timestamp = "20191231T010000Z"
+    named = run_cli([*command, "--name", named_timestamp])
+    assert named.exit_code == ExitCode.SUCCESS
+    assert named.stdout_json()["pruned_backups"] == []
+    assert all((backup_path / name).is_dir() for name in legacy_names)
+
+    automatic = run_cli(command)
+    assert automatic.exit_code == ExitCode.SUCCESS
+    payload = automatic.stdout_json()
+    assert payload["pruned_backups"] == legacy_names[:pruned_count]
+    assert (Path(payload["backup_root"]) / "amp.db").is_file()
+    assert {path.name for path in backup_path.iterdir()} == {
+        *legacy_names[pruned_count:],
+        Path(payload["backup_root"]).name,
+        manual_dir.name,
+        named_timestamp,
+        invalid_date.name,
+        incomplete.name,
+        symlink.name,
+    }
 
 
 def test_backup_create_reconcile_and_restore(

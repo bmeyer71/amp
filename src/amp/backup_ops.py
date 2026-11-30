@@ -19,11 +19,15 @@ from .errors import (
     IntegrityCheckError,
     IntegrityViolation,
     LockUnavailableError,
+    TransientOperationError,
     ValidationIssue,
 )
 from .exit_codes import ExitCode
 from .publication_activation import recover_pending_publication, swap_publication_link
 from .storage import MIGRATIONS, SQLiteLockManager, apply_migrations, connect_database
+
+_BACKUP_TIMESTAMP_FORMAT = "%Y%m%dT%H%M%SZ"
+_BACKUP_TIMESTAMP_PATTERN = re.compile(r"[0-9]{8}T[0-9]{6}Z")
 
 
 def create_backup(
@@ -34,7 +38,8 @@ def create_backup(
     logger: Any,
 ) -> dict[str, object]:
     ensure_runtime_paths(config)
-    backup_name = name or datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    automatic = name is None
+    backup_name = name or datetime.now(UTC).strftime(_BACKUP_TIMESTAMP_FORMAT)
     backup_root = config.paths.backup_path / backup_name
     try:
         logger.debug(
@@ -88,6 +93,7 @@ def create_backup(
         backup_config_path = backup_root / config_path.name
         shutil.copy2(config_path, backup_config_path)
         manifest = {
+            "automatic": automatic,
             "created_at": _utc_now(),
             "config_file": backup_config_path.name,
             "database_file": backup_db_path.name,
@@ -100,10 +106,11 @@ def create_backup(
             json.dumps(manifest, indent=2, sort_keys=True),
             encoding="utf-8",
         )
-        payload = {
+        payload: dict[str, object] = {
             "backup_root": str(backup_root),
             "schema_version": schema_version,
             "pool_blob_count": len(pool_inventory),
+            "pruned_backups": [],
         }
         logger.info(
             "backup.create",
@@ -114,7 +121,6 @@ def create_backup(
             pool_blob_count=len(pool_inventory),
             publication_count=len(publications),
         )
-        return payload
     except Exception as exc:
         if not isinstance(exc, ConfigValidationError):
             logger.error(
@@ -125,6 +131,81 @@ def create_backup(
                 error=str(exc),
             )
         raise
+
+    if automatic and config.backup.retention_count > 0:
+        try:
+            payload["pruned_backups"] = _prune_automatic_backups(
+                backup_root, config.backup.retention_count, logger=logger
+            )
+        except OSError as exc:
+            logger.error(
+                "backup.create",
+                "backup saved but pruning failed",
+                backup_root=str(backup_root),
+                error=str(exc),
+            )
+            raise TransientOperationError(
+                f"backup saved at {backup_root}, but pruning failed: {exc}"
+            ) from exc
+    return payload
+
+
+def _prune_automatic_backups(backup_root: Path, retention_count: int, *, logger: Any) -> list[str]:
+    candidates = sorted(path for path in backup_root.parent.iterdir() if _is_automatic_backup(path))
+    if backup_root not in candidates[-retention_count:]:
+        logger.warning(
+            "backup.create",
+            "skipping pruning because the new backup is not among the newest eligible backups",
+            backup_root=str(backup_root),
+        )
+        return []
+    pruned = []
+    for path in candidates[:-retention_count]:
+        try:
+            shutil.rmtree(path)
+        except FileNotFoundError:
+            if path.exists():
+                raise
+            continue
+        pruned.append(path.name)
+        logger.info("backup.create", "pruned automatic backup", backup_root=str(path))
+    logger.debug(
+        "backup.create",
+        "automatic backup retention applied",
+        eligible_count=len(candidates),
+        retention_count=retention_count,
+        pruned_count=len(pruned),
+    )
+    return pruned
+
+
+def _is_automatic_backup(path: Path) -> bool:
+    if not _BACKUP_TIMESTAMP_PATTERN.fullmatch(path.name) or path.is_symlink() or not path.is_dir():
+        return False
+    manifest_path = path / "manifest.json"
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        return False
+    try:
+        datetime.strptime(path.name, _BACKUP_TIMESTAMP_FORMAT)
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (ValueError, FileNotFoundError, IsADirectoryError):
+        return False
+    # Older manifests do not record whether the name was supplied explicitly.
+    if not isinstance(manifest, dict) or manifest.get("automatic", True) is not True:
+        return False
+    config_name = manifest.get("config_file")
+    if (
+        manifest.get("database_file") != "amp.db"
+        or type(manifest.get("schema_version")) is not int
+        or not isinstance(config_name, str)
+        or Path(config_name).name != config_name
+        or config_name in ("", "..", "amp.db", "manifest.json")
+    ):
+        return False
+    return all(
+        not artifact.is_symlink() and artifact.is_file()
+        for artifact in (path / "amp.db", path / config_name)
+    )
 
 
 def restore_backup(
