@@ -244,7 +244,7 @@ class _SuiteDispatcherState:
 
 
 def _dispatcher_status_path(config: AppConfig, mirror_name: str) -> Path:
-    return config.paths.temp_path / "dispatcher-status" / f"{mirror_name}.json"
+    return config.paths.dispatcher_status_dir / f"{mirror_name}.json"
 
 
 def load_dispatcher_status(config: AppConfig, mirror_name: str) -> dict[str, object] | None:

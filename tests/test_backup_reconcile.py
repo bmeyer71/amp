@@ -234,6 +234,66 @@ def test_orphaned_revision_repair_only_removes_unreferenced_revision_roots(
     assert (revision_root.parent / "redirect").is_symlink()
 
 
+def test_dispatcher_status_is_not_a_reconcile_finding(tmp_path: Path, run_cli) -> None:
+    config_path = tmp_path / "amp.toml"
+    assert run_cli(["init", "--config", str(config_path)]).exit_code == ExitCode.SUCCESS
+    status_dir = tmp_path / "var" / "amp" / "tmp" / "dispatcher-status"
+    status_dir.mkdir()
+    report = status_dir / "local.json"
+    report.write_text('{"status": "completed"}', encoding="utf-8")
+    flags = ["--config", str(config_path), "--format", "json"]
+
+    reconcile = run_cli(["reconcile", *flags])
+    assert reconcile.exit_code == ExitCode.SUCCESS
+    assert reconcile.stdout_json()["findings"] == []
+
+    repair = run_cli(["maintenance", "repair", "--temp", *flags])
+    assert repair.exit_code == ExitCode.SUCCESS
+    assert repair.stdout_json()["repaired_count"] == 0
+    assert report.read_text(encoding="utf-8") == '{"status": "completed"}'
+
+
+def test_temp_repair_preserves_dispatcher_status_and_removes_artifacts(
+    tmp_path: Path, run_cli
+) -> None:
+    config_path = tmp_path / "amp.toml"
+    assert run_cli(["init", "--config", str(config_path)]).exit_code == ExitCode.SUCCESS
+    temp_dir = tmp_path / "var" / "amp" / "tmp"
+    status_dir = temp_dir / "dispatcher-status"
+    status_dir.mkdir()
+    report = status_dir / "local.json"
+    report.write_text('{"status": "completed"}', encoding="utf-8")
+    artifacts = [
+        temp_dir / "fetch" / "transfer.part",
+        status_dir / ".local.json.1.2.tmp",
+        status_dir / "unexpected" / "nested.json",
+    ]
+    for artifact in artifacts:
+        artifact.parent.mkdir(exist_ok=True)
+        artifact.write_text("leftover", encoding="utf-8")
+    external = tmp_path / "retain.json"
+    external.write_text("outside temp", encoding="utf-8")
+    link = status_dir / "linked.json"
+    link.symlink_to(external)
+    flags = ["--config", str(config_path), "--format", "json"]
+
+    reconcile = run_cli(["reconcile", *flags])
+    assert reconcile.exit_code == ExitCode.MAINTENANCE_REQUIRED
+
+    repair = run_cli(["maintenance", "repair", "--temp", *flags])
+    assert repair.exit_code == ExitCode.SUCCESS
+    payload = repair.stdout_json()
+    assert payload["repaired_count"] == 1
+    assert payload["remaining_findings"] == []
+    assert report.read_text(encoding="utf-8") == '{"status": "completed"}'
+    assert external.read_text(encoding="utf-8") == "outside temp"
+    assert not link.is_symlink()
+    assert all(not artifact.exists() for artifact in artifacts)
+    assert {item["message"] for item in reconcile.stdout_json()["findings"]} == {
+        f"leftover temp artifact exists: {artifact}" for artifact in [*artifacts, link]
+    }
+
+
 def test_db_cleanup_uses_fast_default_and_optional_orphan_scan(
     tmp_path: Path,
     run_cli,
