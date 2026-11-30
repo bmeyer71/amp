@@ -34,6 +34,9 @@ log_path = "./var/amp/logs"
 temp_path = "./var/amp/tmp"
 backup_path = "./var/amp/backups"
 
+[backup]
+retention_count = 3
+
 [network]
 connect_timeout = 10
 read_timeout = 300
@@ -123,6 +126,7 @@ nginx_protocol = "https"
 | --- | --- | --- |
 | `version` | File format version for AMP config parsing and validation. | `1` |
 | `[paths]` | Where AMP stores state, package pool content, published output, logs, temp files, and backups. | `data_root`, `database_path`, `pool_path`, `publish_path`, `log_path`, `temp_path`, `backup_path` |
+| `[backup]` | How many automatic metadata backups AMP keeps in `paths.backup_path`. | `retention_count` |
 | `[network]` | Global network behavior for mirrors. | `connect_timeout`, `read_timeout`, `retry_count`, `artifact_integrity_retry_count`, `backoff_seconds`, `parallelism`, `verify_tls`, `user_agent` |
 | `[logging]` | Human/machine log output and redaction behavior. | `level`, `format`, `destination`, `file_path`, `redact_fields`, `correlation_ids`, `per_step_verbosity` |
 | `[integrity]` | SQLite/runtime integrity and lock behavior. | `checksum_enforcement`, `wal_mode`, `foreign_keys`, `busy_timeout_ms`, `lock_ttl_seconds`, `recovery_policy` |
@@ -135,6 +139,12 @@ With `logging.level = "DEBUG"` and `logging.per_step_verbosity = true`, AMP logs
 `network.parallelism` is the maximum number of Step 3 artifact downloads AMP will run at once for a single mirror sync. The same cap applies across `https`/`http`, `file`, and `rsync`, so higher values improve throughput but also increase upstream connections and local I/O pressure.
 
 `network.retry_count` handles transient transport failures such as timeouts, interrupted reads, and failed `rsync` runs. `network.artifact_integrity_retry_count` handles a different case: when AMP finishes downloading a package artifact but the final file size or SHA256 still does not match the repository metadata. In that case AMP deletes the bad temp file, waits according to `network.backoff_seconds`, and retries the full artifact download from scratch up to the configured extra attempt count before failing the sync.
+
+`backup.retention_count` defaults to `3`, including the backup just created. After a successful
+`amp backup create` without `--name`, AMP keeps the newest complete automatic backups by UTC
+directory name (`YYYYMMDDTHHMMSSZ`, such as `20261129T071117Z`). It also recognizes complete
+backups from older AMP versions with that naming format. Backups with custom names are
+never pruned. Set `retention_count = 0` to disable pruning.
 
 ## Optional configuration you can add beyond the default
 

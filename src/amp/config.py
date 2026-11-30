@@ -29,6 +29,7 @@ DEFAULT_AUTOMATION_TIMER_TIME = "03:00:00"
 DEFAULT_AUTOMATION_TIMER_ON_CALENDAR = "*-*-* 03:00:00"
 DEFAULT_LOGROTATE_TIMER_ON_CALENDAR = "daily"
 DEFAULT_LOGROTATE_RETENTION_DAYS = 14
+DEFAULT_BACKUP_RETENTION_COUNT = 3
 _TIMER_TIME_PATTERN = re.compile(
     r"^(?P<hour>\d{2}):(?P<minute>\d{2})(?::(?P<second>\d{2}))?$"
 )
@@ -47,6 +48,11 @@ class PathSettings:
     @property
     def dispatcher_status_dir(self) -> Path:
         return self.temp_path / "dispatcher-status"
+
+
+@dataclass(frozen=True)
+class BackupSettings:
+    retention_count: int = DEFAULT_BACKUP_RETENTION_COUNT
 
 
 @dataclass(frozen=True)
@@ -213,6 +219,7 @@ class MirrorSettings:
 class AppConfig:
     version: int
     paths: PathSettings
+    backup: BackupSettings
     network: NetworkSettings
     logging: LoggingSettings
     integrity: IntegritySettings
@@ -237,6 +244,7 @@ def default_config(base_path: Path) -> AppConfig:
             temp_path=(data_root / "tmp").resolve(),
             backup_path=(data_root / "backups").resolve(),
         ),
+        backup=BackupSettings(),
         network=NetworkSettings(),
         logging=LoggingSettings(file_path=(data_root / "logs" / "amp.log").resolve()),
         integrity=IntegritySettings(),
@@ -263,6 +271,9 @@ publish_path = "./var/amp/publish"
 log_path = "./var/amp/logs"
 temp_path = "./var/amp/tmp"
 backup_path = "./var/amp/backups"
+
+[backup]
+retention_count = 3
 
 [network]
 connect_timeout = 10
@@ -360,6 +371,19 @@ def load_config(config_path: Path) -> AppConfig:
 def parse_config(data: dict[str, Any], base_path: Path) -> AppConfig:
     defaults = default_config(base_path)
     paths_raw = _mapping(data.get("paths"))
+    backup_raw = data.get("backup", {})
+    backup = defaults.backup
+    backup_parse_issues: list[ValidationIssue] = []
+    if not isinstance(backup_raw, dict):
+        backup_parse_issues.append(ValidationIssue("backup", "must be a table"))
+    elif "retention_count" in backup_raw:
+        retention_count = backup_raw["retention_count"]
+        if type(retention_count) is int:
+            backup = BackupSettings(retention_count=retention_count)
+        else:
+            backup_parse_issues.append(
+                ValidationIssue("backup.retention_count", "must be a non-negative integer")
+            )
     network_raw = _mapping(data.get("network"))
     logging_raw = _mapping(data.get("logging"))
     integrity_raw = _mapping(data.get("integrity"))
@@ -402,6 +426,7 @@ def parse_config(data: dict[str, Any], base_path: Path) -> AppConfig:
                 base_path, paths_raw.get("backup_path", defaults.paths.backup_path)
             ),
         ),
+        backup=backup,
         network=NetworkSettings(
             connect_timeout=int(
                 network_raw.get("connect_timeout", defaults.network.connect_timeout)
@@ -627,7 +652,7 @@ def parse_config(data: dict[str, Any], base_path: Path) -> AppConfig:
             ).lower(),
         ),
         mirrors=mirrors,
-        parse_issues=tuple(mirror_parse_issues),
+        parse_issues=(*mirror_parse_issues, *backup_parse_issues),
     )
     return config
 
@@ -673,7 +698,7 @@ def validate_config(config: AppConfig) -> list[ValidationIssue]:
 
     if config.paths.database_path.suffix != ".db":
         issues.append(ValidationIssue("paths.database_path", "should end with '.db'"))
-
+    _validate_non_negative(issues, "backup.retention_count", config.backup.retention_count)
     _validate_positive(
         issues, "network.connect_timeout", config.network.connect_timeout
     )
@@ -1024,6 +1049,7 @@ def config_to_dict(config: AppConfig, *, redact: bool) -> dict[str, Any]:
             "temp_path": str(config.paths.temp_path),
             "backup_path": str(config.paths.backup_path),
         },
+        "backup": {"retention_count": config.backup.retention_count},
         "network": {
             "connect_timeout": config.network.connect_timeout,
             "read_timeout": config.network.read_timeout,

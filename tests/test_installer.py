@@ -57,6 +57,7 @@ def test_run_installer_writes_user_scoped_assets_when_api_is_enabled(
 
     assert bootstrap_path.exists()
     assert export_path.exists()
+    assert "[backup]\nretention_count = 3" in export_path.read_text(encoding="utf-8")
     assert api_service_path.exists()
     assert automation_service_path.exists()
     assert automation_timer_path.exists()

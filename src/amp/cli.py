@@ -568,7 +568,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     backup_create_parser = backup_subparsers.add_parser("create", help="create a backup of config and SQLite metadata")
     backup_create_parser.add_argument("--config", default="amp.toml", help="path to the AMP TOML config")
-    backup_create_parser.add_argument("--name", help="optional backup directory name")
+    backup_create_parser.add_argument("--name", help="name a backup to keep it out of automatic pruning")
     backup_create_parser.add_argument("--format", default="text", choices=("text", "json"), help="result output format")
     backup_create_parser.set_defaults(handler=_handle_backup_create)
 

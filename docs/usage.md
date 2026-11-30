@@ -975,9 +975,14 @@ usage: amp backup create [-h] [--config CONFIG] [--name NAME] [--format {text,js
 options:
   -h, --help            show this help message and exit
   --config CONFIG       path to the AMP TOML config
-  --name NAME           optional backup directory name
+  --name NAME           name a backup to keep it out of automatic pruning
   --format {text,json}  result output format
 ```
+
+Schedule `amp backup create` without `--name` to apply `[backup].retention_count` after each
+successful backup. Use a descriptive `--name` for manual backups you want to keep. Named
+backups neither trigger pruning nor count toward retention. The JSON result lists any
+removed directory names in `pruned_backups`.
 
 ### `amp backup restore`
 
