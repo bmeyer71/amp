@@ -1024,7 +1024,7 @@ options:
   --publication-links   repair missing or drifted publication symlinks
   --publication-roots   rebase publication roots in the database to the current publish_path/.revisions layout
   --staging             remove stale files under publish/.staging
-  --temp                remove leftover files under temp_path
+  --temp                remove leftover files under temp_path, preserving dispatcher status reports
   --orphaned-revisions  remove revision directories not referenced by publication history
   --stale-operations    mark stale running operations as failed when they exceed the lock TTL
   --all                 apply all supported safe repair actions
@@ -1034,6 +1034,10 @@ options:
 Orphan cleanup only considers real revision roots at `publish/.revisions/<publication>/r<number>`.
 It does not scan inside revisions or remove roots referenced by successful history, active
 publications, pending activations, or live publication symlinks.
+
+`amp reconcile` does not report mirror dispatcher status JSON files in `temp_path/dispatcher-status/`
+as leftovers. `amp maintenance repair --temp` and `--all` preserve these reports while still
+removing leftover artifacts, including incomplete status writes.
 
 ### `amp verify`
 

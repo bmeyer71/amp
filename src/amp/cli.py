@@ -592,7 +592,11 @@ def build_parser() -> argparse.ArgumentParser:
     repair_parser.add_argument("--publication-links", action="store_true", help="repair missing or drifted publication symlinks")
     repair_parser.add_argument("--publication-roots", action="store_true", help="rebase publication roots in the database to the current publish_path/.revisions layout")
     repair_parser.add_argument("--staging", action="store_true", help="remove stale files under publish/.staging")
-    repair_parser.add_argument("--temp", action="store_true", help="remove leftover files under temp_path")
+    repair_parser.add_argument(
+        "--temp",
+        action="store_true",
+        help="remove leftover files under temp_path, preserving dispatcher status reports",
+    )
     repair_parser.add_argument("--orphaned-revisions", action="store_true", help="remove revision directories not referenced by publication history")
     repair_parser.add_argument("--stale-operations", action="store_true", help="mark stale running operations as failed when they exceed the lock TTL")
     repair_parser.add_argument("--all", action="store_true", help="apply all supported safe repair actions")

@@ -44,6 +44,10 @@ class PathSettings:
     temp_path: Path
     backup_path: Path
 
+    @property
+    def dispatcher_status_dir(self) -> Path:
+        return self.temp_path / "dispatcher-status"
+
 
 @dataclass(frozen=True)
 class NetworkSettings:

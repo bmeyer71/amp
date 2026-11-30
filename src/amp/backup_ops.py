@@ -6,13 +6,14 @@ import re
 import shutil
 import sqlite3
 import tomllib
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from .config import AppConfig, ensure_runtime_paths, parse_config
+from .config import AppConfig, PathSettings, ensure_runtime_paths, parse_config
 from .errors import (
     ConfigValidationError,
     IntegrityCheckError,
@@ -466,16 +467,13 @@ def run_repair(
                         }
                     )
 
-            if clean_temp:
-                if config.paths.temp_path.exists():
-                    shutil.rmtree(config.paths.temp_path)
-                    config.paths.temp_path.mkdir(parents=True, exist_ok=True)
-                    repaired.append(
-                        {
-                            "path": "temp.leftover_artifacts",
-                            "message": f"removed temp artifacts under {config.paths.temp_path}",
-                        }
-                    )
+            if clean_temp and _remove_temp_artifacts(config.paths):
+                repaired.append(
+                    {
+                        "path": "temp.leftover_artifacts",
+                        "message": f"removed temp artifacts under {config.paths.temp_path}",
+                    }
+                )
 
             if prune_orphaned_revisions:
                 # Exclude publication activation between checking references and removing a root.
@@ -629,6 +627,68 @@ def _iter_orphaned_revision_roots(
                 yield revision_dir
 
 
+@contextmanager
+def _scan_temp_directory(
+    path: Path, *, anchor: bool, parent_fd: int | None = None
+) -> Iterator[tuple[Iterator[os.DirEntry[str]], int | None]]:
+    if not anchor or not shutil.rmtree.avoids_symlink_attacks:
+        with os.scandir(path) as entries:
+            yield entries, None
+        return
+
+    # Keep deletions relative to the directory we scanned, even if its path has changed.
+    fd = os.open(
+        path if parent_fd is None else path.name,
+        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+        dir_fd=parent_fd,
+    )
+    try:
+        with os.scandir(fd) as entries:
+            yield entries, fd
+    finally:
+        os.close(fd)
+
+
+def _iter_temp_artifacts(
+    paths: PathSettings, *, anchor: bool = False
+) -> Generator[tuple[Path, bool, int | None], None, None]:
+    if not paths.temp_path.exists():
+        return
+    status_dir = paths.dispatcher_status_dir
+    with _scan_temp_directory(paths.temp_path, anchor=anchor) as (entries, temp_fd):
+        for entry in entries:
+            path = paths.temp_path / entry.name
+            is_dir = entry.is_dir(follow_symlinks=False)
+            if path != status_dir or not is_dir:
+                yield path, is_dir, temp_fd
+                continue
+            with _scan_temp_directory(status_dir, anchor=anchor, parent_fd=temp_fd) as (
+                status_entries,
+                status_fd,
+            ):
+                for child in status_entries:
+                    child_path = status_dir / child.name
+                    if child_path.suffix != ".json" or not child.is_file(follow_symlinks=False):
+                        yield child_path, child.is_dir(follow_symlinks=False), status_fd
+
+
+def _remove_temp_artifacts(paths: PathSettings) -> bool:
+    if paths.temp_path.is_symlink():
+        raise IntegrityCheckError(
+            [ValidationIssue("paths.temp_path", f"refusing to clean symlink: {paths.temp_path}")]
+        )
+    removed = False
+    with closing(_iter_temp_artifacts(paths, anchor=True)) as artifacts:
+        for entry, is_dir, dir_fd in artifacts:
+            target = entry if dir_fd is None else entry.name
+            if is_dir:
+                shutil.rmtree(target, dir_fd=dir_fd)
+            else:
+                os.unlink(target, dir_fd=dir_fd)
+            removed = True
+    return removed
+
+
 def _collect_reconcile_findings(
     connection: sqlite3.Connection, config: AppConfig
 ) -> list[dict[str, str]]:
@@ -712,8 +772,9 @@ def _collect_reconcile_findings(
                 }
             )
 
-    if config.paths.temp_path.exists():
-        for child in config.paths.temp_path.rglob("*"):
+    for entry, is_dir, _ in _iter_temp_artifacts(config.paths):
+        children = entry.rglob("*") if is_dir else (entry,)
+        for child in children:
             if child.is_file():
                 findings.append(
                     {
